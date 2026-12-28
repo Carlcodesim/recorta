@@ -1,13 +1,25 @@
-# Dependencias
+# Dependencias web
 node_modules/
-
-# Generado por scripts/setup-vendor.mjs tras npm install
 vendor/
+
+# Build .NET / WPF
+bin/
+obj/
+out/
+dist/
+artifacts/
+.vs/
+*.user
+*.suo
+
+# FFmpeg nativo descargado localmente
+tools/ffmpeg/
 
 # Logs y temporales
 *.log
 *.tmp
 nul
+TestResults/
 
 # Variables de entorno
 .env

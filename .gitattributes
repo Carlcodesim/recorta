@@ -1,5 +1,12 @@
 * text=auto
 *.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=lf
+*.cs text eol=lf
+*.csproj text eol=lf
+*.xaml text eol=lf
+*.slnx text eol=lf
+*.manifest text eol=lf
 *.js text eol=lf
 *.mjs text eol=lf
 *.css text eol=lf
