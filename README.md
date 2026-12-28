@@ -4,6 +4,20 @@ Editor de video minimalista, rápido y **100% local**: tus videos nunca se suben
 
 La aplicación principal es **nativa para Windows** (C#, WPF y .NET 10), con reproducción nativa mediante **LibVLC** y exportación con **FFmpeg nativo**. También se incluye en la raíz del repositorio la versión web original, que funciona íntegramente en el navegador con `ffmpeg.wasm`.
 
+## Descargar (la forma más fácil, sin configurar nada)
+
+👉 **[Descargar Recorta para Windows (ZIP)](https://github.com/Carlcodesim/recorta/releases/latest/download/Recorta-win-x64.zip)**
+
+1. Descarga el ZIP.
+2. Extrae **toda** la carpeta (por ejemplo en `C:\Recorta` o en el Escritorio).
+3. Abre **`Recorta.exe`**.
+
+**Requisitos:** Windows 10 u 11 de 64 bits (x64). No necesitas instalar .NET, FFmpeg ni nada más: ya viene todo incluido.
+
+> Si Windows SmartScreen muestra un aviso (la app no tiene firma digital), pulsa **Más información → Ejecutar de todas formas**.
+>
+> Importante: no muevas `Recorta.exe` fuera de la carpeta extraída; necesita las carpetas `ffmpeg/` y `libvlc/` que vienen junto a él.
+
 ## Funciones
 
 - **Línea de tiempo completa**:
