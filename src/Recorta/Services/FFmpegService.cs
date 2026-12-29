@@ -172,8 +172,17 @@ public static class FFmpegService
         }
     }
 
-    public static async Task<MediaInfo> ProbeAsync(string filePath, CancellationToken cancellationToken = default)
+    public static async Task<MediaInfo> ProbeAsync(
+        string filePath,
+        CancellationToken cancellationToken = default,
+        bool useCache = true)
     {
+        if (useCache)
+        {
+            MediaInfo? cached = MediaCacheService.TryLoadMediaInfo(filePath);
+            if (cached is not null) return cached;
+        }
+
         string ffprobe = FfprobePath;
         var args = new[]
         {
@@ -256,7 +265,9 @@ public static class FFmpegService
             throw new InvalidOperationException("No se pudo determinar la duración de este video.");
         }
 
-        return new MediaInfo(filePath, duration, width, height, videoCodec, audioCodec, size, fps);
+        var info = new MediaInfo(filePath, duration, width, height, videoCodec, audioCodec, size, fps);
+        if (useCache) MediaCacheService.SaveMediaInfo(info);
+        return info;
     }
 
     public static async Task<List<BitmapImage>> GenerateThumbnailsAsync(
@@ -264,9 +275,21 @@ public static class FFmpegService
         double duration,
         int count,
         IProgress<int>? completedCount = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool useCache = true)
     {
         count = Math.Clamp(count, 4, 24);
+
+        if (useCache)
+        {
+            List<BitmapImage>? cached = MediaCacheService.TryLoadThumbnails(inputPath, duration, count);
+            if (cached is not null)
+            {
+                completedCount?.Report(count);
+                return cached;
+            }
+        }
+
         string ffmpeg = FfmpegPath;
         string tempDir = Path.Combine(Path.GetTempPath(), "recorta-thumbs-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
@@ -322,6 +345,10 @@ public static class FFmpegService
             });
 
             await Task.WhenAll(tasks);
+            if (useCache)
+            {
+                MediaCacheService.SaveThumbnails(inputPath, duration, count, results);
+            }
             return results.Where(b => b is not null).Select(b => b!).ToList();
         }
         finally
@@ -334,10 +361,18 @@ public static class FFmpegService
         string inputPath,
         double duration,
         int buckets = 480,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool useCache = true)
     {
-        string ffmpeg = FfmpegPath;
         buckets = Math.Max(16, buckets);
+
+        if (useCache)
+        {
+            float[]? cached = MediaCacheService.TryLoadWaveform(inputPath, duration, buckets);
+            if (cached is not null) return cached;
+        }
+
+        string ffmpeg = FfmpegPath;
         float[] peaks = new float[buckets];
 
         var psi = new ProcessStartInfo
@@ -426,13 +461,16 @@ public static class FFmpegService
         float maxPeak = 0;
         foreach (float p in peaks) if (p > maxPeak) maxPeak = p;
 
-        if (maxPeak <= 0) return peaks;
-
-        float scale = 1f / maxPeak;
-        for (int i = 0; i < peaks.Length; i++)
+        if (maxPeak > 0)
         {
-            peaks[i] = Math.Clamp(peaks[i] * scale, 0f, 1f);
+            float scale = 1f / maxPeak;
+            for (int i = 0; i < peaks.Length; i++)
+            {
+                peaks[i] = Math.Clamp(peaks[i] * scale, 0f, 1f);
+            }
         }
+
+        if (useCache) MediaCacheService.SaveWaveform(inputPath, duration, buckets, peaks);
         return peaks;
     }
 
@@ -445,18 +483,20 @@ public static class FFmpegService
         if (amp > peaks[bucket]) peaks[bucket] = amp;
     }
 
-    public static async Task ExportAsync(
+    public static async Task<ExportResult> ExportAsync(
         ExportRequest request,
         IProgress<double>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ExportOptions? options = null)
     {
         if (request.DurationSeconds < 0.05)
             throw new ArgumentException("El fragmento seleccionado es demasiado corto.");
 
         string ffmpeg = FfmpegPath;
         string inv(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
+        var sw = Stopwatch.StartNew();
 
-        var args = new List<string>
+        var baseArgs = new List<string>
         {
             "-y", "-hide_banner", "-nostats",
             "-progress", "pipe:1",
@@ -467,57 +507,162 @@ public static class FFmpegService
             "-max_muxing_queue_size", "1024"
         };
 
-        switch (request.Format)
+        if (request.Format == ExportFormatKind.Mp4FastCopy)
         {
-            case ExportFormatKind.Mp4Precise:
-                args.AddRange(new[]
-                {
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"
-                });
-                if (request.HasAudio)
-                {
-                    args.AddRange(new[] { "-af", "volume=" + inv(request.VolumePercent / 100.0), "-c:a", "aac", "-b:a", "128k" });
-                }
-                else
-                {
-                    args.Add("-an");
-                }
-                args.AddRange(new[] { "-movflags", "+faststart", request.OutputPath });
-                break;
+            var copyVideo = new List<string>();
+            if (request.HasAudio) copyVideo.AddRange(new[] { "-c", "copy" });
+            else copyVideo.AddRange(new[] { "-c:v", "copy", "-an" });
 
-            case ExportFormatKind.Mp4FastCopy:
-                if (request.HasAudio)
-                {
-                    args.AddRange(new[] { "-c", "copy" });
-                }
-                else
-                {
-                    args.AddRange(new[] { "-c:v", "copy", "-an" });
-                }
-                args.AddRange(new[] { "-movflags", "+faststart", request.OutputPath });
-                break;
-
-            case ExportFormatKind.Webm:
-                args.AddRange(new[] { "-c:v", "libvpx", "-b:v", "1M", "-crf", "30", "-threads", "4", "-pix_fmt", "yuv420p" });
-                if (request.HasAudio)
-                {
-                    args.AddRange(new[] { "-af", "volume=" + inv(request.VolumePercent / 100.0), "-c:a", "libopus", "-b:a", "96k" });
-                }
-                else
-                {
-                    args.Add("-an");
-                }
-                args.Add(request.OutputPath);
-                break;
-
-            default:
-                throw new ArgumentOutOfRangeException(nameof(request.Format));
+            await RunExportOnceAsync(ffmpeg, baseArgs, copyVideo,
+                new[] { "-movflags", "+faststart", request.OutputPath },
+                request.OutputPath, request.DurationSeconds, progress, cancellationToken).ConfigureAwait(false);
+            return new ExportResult("copy", false, false, sw.Elapsed);
         }
 
-        if (File.Exists(request.OutputPath))
+        if (request.Format == ExportFormatKind.Webm)
         {
-            try { File.Delete(request.OutputPath); } catch { }
+            var webmVideo = new List<string>
+            {
+                "-c:v", "libvpx", "-b:v", "1M", "-crf", "30", "-threads", "4", "-pix_fmt", "yuv420p"
+            };
+            if (request.HasAudio)
+            {
+                webmVideo.AddRange(new[] { "-af", "volume=" + inv(request.VolumePercent / 100.0), "-c:a", "libopus", "-b:a", "96k" });
+            }
+            else
+            {
+                webmVideo.Add("-an");
+            }
+
+            await RunExportOnceAsync(ffmpeg, baseArgs, webmVideo,
+                new[] { request.OutputPath },
+                request.OutputPath, request.DurationSeconds, progress, cancellationToken).ConfigureAwait(false);
+            return new ExportResult("libvpx", false, false, sw.Elapsed);
         }
+
+        if (request.Format != ExportFormatKind.Mp4Precise)
+            throw new ArgumentOutOfRangeException(nameof(request.Format));
+
+        string[] cpuAudio = request.HasAudio
+            ? new[] { "-af", "volume=" + inv(request.VolumePercent / 100.0), "-c:a", "aac", "-b:a", "128k" }
+            : new[] { "-an" };
+        string[] mp4Tail = { "-movflags", "+faststart", request.OutputPath };
+
+        var cpuVideo = new List<string>
+        {
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        };
+        cpuVideo.AddRange(cpuAudio);
+
+        // Selección de encoder por hardware (solo MP4 preciso).
+        GpuEncoderInfo? gpu = null;
+        bool useGpu = options?.UseHardwareEncoding ?? true;
+        if (useGpu)
+        {
+            if (!string.IsNullOrWhiteSpace(options?.PreferredHardwareEncoderId))
+            {
+                string id = options.PreferredHardwareEncoderId.Trim();
+                if (!GpuEncoderService.IsMarkedFailing(id) && !GpuEncoderService.IsMarkedFailing(ResolveCandidateId(id)))
+                {
+                    gpu = GpuEncoderService.ResolveCandidate(id);
+                }
+            }
+            else
+            {
+                try
+                {
+                    gpu = await GpuEncoderService.GetAvailableAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    gpu = null;
+                }
+
+                if (gpu is not null && GpuEncoderService.IsMarkedFailing(gpu.Id)) gpu = null;
+            }
+        }
+
+        if (gpu is not null)
+        {
+            int width = request.Width;
+            int height = request.Height;
+            if (width <= 0 || height <= 0)
+            {
+                var cachedInfo = MediaCacheService.TryLoadMediaInfo(request.InputPath);
+                if (cachedInfo is not null)
+                {
+                    width = cachedInfo.Width;
+                    height = cachedInfo.Height;
+                }
+            }
+
+            options?.EngineStatus?.Report("GPU · " + gpu.ShortName);
+            var gpuVideo = new List<string>(gpu.BuildVideoArgs(width, height));
+            gpuVideo.AddRange(cpuAudio);
+
+            try
+            {
+                await RunExportOnceAsync(ffmpeg, baseArgs, gpuVideo, mp4Tail,
+                    request.OutputPath, request.DurationSeconds, progress, cancellationToken).ConfigureAwait(false);
+
+                progress?.Report(1.0);
+                return new ExportResult(gpu.EncoderName, true, false, sw.Elapsed);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                // Jamás reintentar en CPU si el usuario canceló la exportación.
+                if (cancellationToken.IsCancellationRequested)
+                    throw new OperationCanceledException(cancellationToken);
+
+                GpuEncoderService.MarkAsFailing(gpu.Id);
+                options?.EngineStatus?.Report("CPU · libx264");
+                progress?.Report(0);
+            }
+
+            await RunExportOnceAsync(ffmpeg, baseArgs, cpuVideo, mp4Tail,
+                request.OutputPath, request.DurationSeconds, progress, cancellationToken).ConfigureAwait(false);
+
+            progress?.Report(1.0);
+            return new ExportResult("libx264", false, true, sw.Elapsed);
+        }
+
+        options?.EngineStatus?.Report("CPU · libx264");
+        await RunExportOnceAsync(ffmpeg, baseArgs, cpuVideo, mp4Tail,
+            request.OutputPath, request.DurationSeconds, progress, cancellationToken).ConfigureAwait(false);
+
+        progress?.Report(1.0);
+        return new ExportResult("libx264", false, false, sw.Elapsed);
+    }
+
+    private static string ResolveCandidateId(string idOrCodec)
+        => GpuEncoderService.ResolveCandidate(idOrCodec).Id;
+
+    private static async Task RunExportOnceAsync(
+        string ffmpeg,
+        List<string> baseArgs,
+        List<string> codecAndFilterArgs,
+        string[] tailArgs,
+        string outputPath,
+        double durationSeconds,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken)
+    {
+        var args = new List<string>(baseArgs.Count + codecAndFilterArgs.Count + tailArgs.Length);
+        args.AddRange(baseArgs);
+        args.AddRange(codecAndFilterArgs);
+        args.AddRange(tailArgs);
+
+        try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
 
         try
         {
@@ -536,13 +681,13 @@ public static class FFmpegService
                             double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double s))
                         {
                             double elapsed = h * 3600 + m * 60 + s;
-                            double ratio = Math.Clamp(elapsed / request.DurationSeconds, 0, 0.995);
+                            double ratio = Math.Clamp(elapsed / durationSeconds, 0, 0.995);
                             progress?.Report(ratio);
                         }
                     }
                     return Task.CompletedTask;
                 },
-                cancellationToken: cancellationToken);
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
             if (exitCode != 0)
             {
@@ -554,17 +699,16 @@ public static class FFmpegService
                         : $"No se pudo codificar el video: {detail}");
             }
 
-            var info = new FileInfo(request.OutputPath);
+            var info = new FileInfo(outputPath);
             if (!info.Exists || info.Length == 0)
             {
                 throw new InvalidOperationException("FFmpeg no generó el archivo de salida.");
             }
-
-            progress?.Report(1.0);
         }
-        catch (OperationCanceledException)
+        catch
         {
-            try { if (File.Exists(request.OutputPath)) File.Delete(request.OutputPath); } catch { }
+            // Limpiar cualquier archivo incompleto (cancelación o error del encoder).
+            try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
             throw;
         }
     }

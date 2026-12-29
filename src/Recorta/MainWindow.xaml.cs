@@ -94,12 +94,43 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (FFmpegService.FindBinDirectory() is not null)
+        {
+            StartGpuDetectionBackground();
+            _ = MediaCacheService.PruneAsync();
+        }
+
         string? toOpen = InitialFilePath;
         InitialFilePath = null;
         if (!string.IsNullOrEmpty(toOpen) && File.Exists(toOpen))
         {
             await LoadFileAsync(toOpen);
         }
+    }
+
+    private int _gpuDetectionStarted;
+    private GpuEncoderInfo? _gpuEncoder;
+
+    private void StartGpuDetectionBackground()
+    {
+        if (Interlocked.CompareExchange(ref _gpuDetectionStarted, 1, 0) != 0) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var gpu = await GpuEncoderService.GetAvailableAsync().ConfigureAwait(false);
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    _gpuEncoder = gpu;
+                    UpdateFormatHint();
+                });
+            }
+            catch
+            {
+                // Sin GPU o sin encoder de hardware: se usa CPU automáticamente.
+            }
+        });
     }
 
     private void Window_Closed(object? sender, EventArgs e)
@@ -232,6 +263,8 @@ public partial class MainWindow : Window
                 {
                     if (gen == _loadGeneration) TimelineLoadingText.Text = msg;
                 }), ct);
+
+            StartGpuDetectionBackground();
 
             var info = await FFmpegService.ProbeAsync(filePath, ct);
             if (gen != _loadGeneration) return;
@@ -573,7 +606,14 @@ public partial class MainWindow : Window
     {
         if (FormatComboBox.SelectedItem is ExportFormatOption opt && FormatHintText is not null)
         {
-            FormatHintText.Text = opt.Hint;
+            if (opt.Kind == ExportFormatKind.Mp4Precise && _gpuEncoder is not null)
+            {
+                FormatHintText.Text = opt.Hint + $"\nAceleración GPU activa ({_gpuEncoder.ShortName}).";
+            }
+            else
+            {
+                FormatHintText.Text = opt.Hint;
+            }
         }
     }
 
@@ -620,6 +660,8 @@ public partial class MainWindow : Window
         double duration = _trim.CutDuration;
         double vol = VolumeSlider.Value;
         bool hasAudio = _mediaInfo.HasAudio;
+        int srcWidth = _mediaInfo.Width;
+        int srcHeight = _mediaInfo.Height;
 
         _userInitiatedPlay = false;
         _player.Pause();
@@ -647,20 +689,40 @@ public partial class MainWindow : Window
             ProgressText.Text = "Preparando exportación…";
             SetStatus("Exportando…", StatusKind.Busy);
 
-            var req = new ExportRequest(inputPath, outputPath, start, duration, opt.Kind, vol, hasAudio);
+            var req = new ExportRequest(inputPath, outputPath, start, duration, opt.Kind, vol, hasAudio, srcWidth, srcHeight);
+
+            string engineLabel = opt.Kind == ExportFormatKind.Mp4Precise ? "CPU · libx264" : "";
+            var engineStatus = new Progress<string>(label =>
+            {
+                engineLabel = label;
+                ProgressText.Text = label.StartsWith("GPU", StringComparison.Ordinal)
+                    ? $"Exportando con {label}…"
+                    : "Exportando en CPU (libx264)…";
+            });
             var progress = new Progress<double>(p =>
             {
                 ExportProgressBar.Value = p * 100;
-                ProgressText.Text = $"Exportando video… {(int)Math.Round(p * 100)}%";
+                string suffix = string.IsNullOrEmpty(engineLabel) ? "" : $" · {engineLabel}";
+                ProgressText.Text = $"Exportando video… {(int)Math.Round(p * 100)}%{suffix}";
             });
 
-            await FFmpegService.ExportAsync(req, progress, _exportCts.Token);
+            var options = new ExportOptions
+            {
+                UseHardwareEncoding = true,
+                EngineStatus = engineStatus
+            };
+
+            var result = await FFmpegService.ExportAsync(req, progress, _exportCts.Token, options);
 
             _lastExportedFile = outputPath;
             long size = new FileInfo(outputPath).Length;
             ExportProgressBar.Value = 100;
-            ProgressText.Text = $"Listo · {TimeFormatter.FormatBytes(size)}";
-            SuccessText.Text = "Guardado en:\n" + outputPath;
+            string engineSummary = string.IsNullOrEmpty(engineLabel)
+                ? ""
+                : $" · {engineLabel}";
+            ProgressText.Text = $"Listo · {TimeFormatter.FormatBytes(size)} · {result.Elapsed.TotalSeconds:0.0} s{engineSummary}";
+            SuccessText.Text = "Guardado en:\n" + outputPath +
+                               (result.UsedFallback ? "\n(Se usó CPU automáticamente al no responder la GPU)." : "");
             SuccessPanel.Visibility = Visibility.Visible;
             SetStatus("Exportado", StatusKind.Success);
         }

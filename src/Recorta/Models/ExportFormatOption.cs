@@ -46,4 +46,6 @@ public sealed record ExportRequest(
     double DurationSeconds,
     ExportFormatKind Format,
     double VolumePercent,
-    bool HasAudio);
+    bool HasAudio,
+    int Width = 0,
+    int Height = 0);

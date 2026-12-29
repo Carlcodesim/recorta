@@ -29,6 +29,8 @@ La aplicación principal es **nativa para Windows** (C#, WPF y .NET 10), con rep
   - Zonas fuera del recorte atenuadas y botón **Restablecer recorte**.
 - **Vista previa limitada al recorte**: al reproducir desde antes de la entrada o pasar la salida, salta automáticamente al punto de entrada.
 - **Ajuste de volumen** (0–150 %) con preescucha en tiempo real durante la reproducción.
+- **Exportación MP4 acelerada por GPU** (NVIDIA NVENC, Intel Quick Sync y AMD AMF) con detección real en hardware y **respaldo automático a CPU** (`libx264`) si la GPU no está disponible o falla.
+- **Caché local inteligente** de miniaturas, onda de audio y metadatos: volver a abrir un video ya visto carga su línea de tiempo casi al instante.
 - **Tres formatos de exportación** (MP4 preciso, MP4 rápido sin recodificar y WebM).
 - **Abrir archivos** con el botón *Abrir video*, con **arrastrar y soltar** sobre la ventana, con `Ctrl+O` o pasando la ruta del video como argumento a `Recorta.exe`.
 - Estética minimalista en tonos piedra cálidos con acento coral, interfaz en español y compatibilidad con escalado DPI por monitor (125 %, 150 %, etc.).
@@ -76,11 +78,26 @@ Si solo quieres la carpeta `dist/Recorta` sin crear el ZIP, omite `-Zip`.
 
 | Opción | Códecs | Cuándo usarla |
 | --- | --- | --- |
-| **MP4 · Preciso (H.264 + AAC)** | `libx264` + `aac` | Recorte exacto al milisegundo y aplica el volumen elegido. Es la opción universal. |
+| **MP4 · Preciso (H.264 + AAC)** | GPU: `h264_nvenc` / `h264_qsv` / `h264_amf` · CPU: `libx264` + `aac` | Recorte exacto al milisegundo y aplica el volumen elegido. Usa GPU si está disponible y pasa automáticamente a CPU si hace falta. |
 | **MP4 · Rápido (sin recodificar)** | copia directa (`-c copy`) | Casi instantáneo y sin pérdida de calidad. Corta en el fotograma clave más cercano y conserva el volumen original. |
 | **WebM · VP8 + Opus** | `libvpx` + `libopus` | Formato abierto ideal para web; recodifica vídeo y audio. |
 
 Para entrada, LibVLC y FFmpeg aceptan la mayoría de formatos habituales (MP4, WebM, MKV, MOV, AVI, etc.). Si el video no tiene pista de audio, la exportación omite automáticamente el filtro de volumen y el códec de audio.
+
+### Aceleración por GPU (con respaldo automático)
+
+- Al abrir la app se detecta la GPU **probando un mini-encode real** en segundo plano (no basta con que `ffmpeg -encoders` liste el encoder, que también aparece aunque no haya tarjeta compatible). Así no se ralentiza la interfaz ni se dan falsos positivos sin driver.
+- Orden de preferencia: **NVIDIA NVENC** → **Intel Quick Sync** (modo VDEnc de bajo consumo, escalando el bitrate según la resolución; con variante clásica si el driver no admite VDEnc) → **AMD AMF**.
+- El orden, el corte exacto, el filtro de volumen (`volume=`) y el audio AAC (`128k`) son idénticos en GPU y en CPU.
+- **Fallback seguro**: si el encoder de GPU falla durante la exportación, Recorta lo marca para el resto de la sesión, borra el archivo parcial y continúa automáticamente con `libx264`. Si **cancelas** la exportación, se detiene de inmediato y **nunca** reintenta en CPU.
+- La interfaz indica de forma discreta si la aceleración GPU está activa (debajo del selector de formato) y qué motor se usó junto con el tiempo empleado al terminar.
+
+### Caché local de línea de tiempo
+
+- Guarda metadatos (`ffprobe`), miniaturas (JPG 192×108) y onda de audio en `%LOCALAPPDATA%\Recorta\cache`. Todo permanece en tu equipo: no se sube nada a internet.
+- **Nunca sirve datos viejos**: cada entrada se identifica con un hash de ruta + tamaño + fecha de última modificación + versión de formato de caché. Si editas, reemplazas o sobrescribes el video, la caché anterior deja de coincidir automáticamente.
+- **Escritura atómica y tolerante a corrupción**: los archivos se escriben en temporal y se mueven de forma atómica. Si una entrada está incompleta o corrupta (por ejemplo un apagón a mitad de escritura), se descarta y se regenera sola.
+- **Limpieza automática (LRU)**: se eliminan entradas con más de 30 días sin usarse y, si la caché supera **300 MB**, se borran primero las menos recientes.
 
 ### Atajos de teclado
 
@@ -104,11 +121,13 @@ También puedes abrir un video directamente desde terminal:
 - **`src/Recorta/`** — proyecto WPF (`net10.0-windows`, `win-x64`).
   - `Controls/TimelineControl.cs` — línea de tiempo dibujada vectorialmente con `OnRender` (regla, fotogramas, onda, asas, cabezal), gestión de arrastre con captura de ratón, eventos de previsualización limitados en frecuencia y soporte de UI Automation (`ItemStatus`).
   - `Services/PlayerService.cs` — vista previa nativa con **LibVLCSharp.WPF** y **VideoLAN.LibVLC.Windows** (`libvlc/win-x64`).
-  - `Services/FFmpegService.cs` — localización / descarga de FFmpeg, análisis con `ffprobe`, generación de miniaturas y onda PCM, y exportación con `ffmpeg.exe`. Busca FFmpeg en este orden:
+  - `Services/FFmpegService.cs` — localización / descarga de FFmpeg, análisis con `ffprobe`, generación de miniaturas y onda PCM (integrados con la caché de disco), y exportación con `ffmpeg.exe` (con selección GPU + fallback a `libx264`). Busca FFmpeg en este orden:
     1. Carpeta `ffmpeg/` junto a `Recorta.exe`.
     2. `%LOCALAPPDATA%\Recorta\ffmpeg` (donde se guarda si la app lo descarga automáticamente).
     3. `tools/ffmpeg/` subiendo directorios (cómodo al depurar desde Visual Studio).
     4. Carpetas incluidas en la variable de entorno `PATH`.
+  - `Services/GpuEncoderService.cs` — detección de hardware real mediante mini-encodes temporales en paralelo (NVENC / QSV / AMF), memorizada por sesión y marcado de encoders que fallan en tiempo de ejecución.
+  - `Services/MediaCacheService.cs` — caché en disco versionada, atómica y con poda LRU de metadatos, miniaturas y onda PCM.
   - `Services/ProcessRunner.cs` — ejecución de procesos externos sin `cmd.exe` (`ProcessStartInfo.ArgumentList`), con codificación UTF-8, lectura de `-progress pipe:1`, cancelación mediante cierre del árbol de procesos y borrado del archivo incompleto.
   - `Models/` — estado del recorte (`TrimState`, separación mínima de 0,2 s), metadatos del medio y presets de exportación.
 - **`scripts/setup-native.ps1`** — descarga FFmpeg 9.1 (build essentials de `GyanD/codexffmpeg`) en `tools/ffmpeg/` usando `curl.exe`. Es idempotente.
@@ -124,7 +143,10 @@ Generan clips de prueba con FFmpeg y verifican recorte, miniaturas, onda, format
 dotnet run --project tests/Recorta.Tests/Recorta.Tests.csproj -c Release
 ```
 
-Cubre 12 casos: límites de `TrimState`, formato de tiempos, lectura con `ffprobe`, miniaturas 192×108 congeladas para cruzar hilos, onda de audio real, MP4 preciso con recorte exacto, MP4 rápido sin recodificar, WebM VP8/Opus, MP4 sin pista de audio, entrada WebM y cancelación a mitad de exportación (sin archivo parcial ni procesos `ffmpeg` huérfanos). Devuelve código de salida `0` si todo pasa.
+Cubre 22 casos: límites de `TrimState`, formato de tiempos, lectura con `ffprobe`, miniaturas 192×108 congeladas para cruzar hilos, onda de audio real, MP4 preciso con recorte exacto, MP4 rápido sin recodificar, WebM VP8/Opus, MP4 sin pista de audio, entrada WebM, cancelación a mitad de exportación (sin archivo parcial ni procesos `ffmpeg` huérfanos), y además:
+
+- **Caché**: aciertos en la 2ª carga sin volver a ejecutar `ffprobe`/FFmpeg, invalidación al cambiar tamaño o fecha de modificación, autorreparación ante JSON/JPG/binario corruptos y poda LRU por antigüedad y tamaño máximo.
+- **GPU y respaldo**: detección real con mini-encode, exportación MP4 preciso por GPU (o CPU si no hay GPU) verificando duración exacta, resolución y volumen aplicado (medido en dB con `volumedetect`), fallback a `libx264` por encoder inexistente y por driver/GPU no disponible, desactivación explícita de GPU y cancelación sin reintento en CPU.
 
 ### 2. Prueba E2E de interfaz nativa
 
